@@ -1,0 +1,110 @@
+namespace vamp_resend
+
+/// One recipient per delivery, with independently rendered text and HTML.
+@derive(std.Json)
+pub struct Message {
+    @std.Json(rename: "from") pub sender: str
+    @std.Json(rename: "to") pub recipient: str
+    pub subject: str
+    pub text: str
+    pub html: str
+    @std.Json(omit_empty) pub reply_to: str = ""
+}
+
+/// Only bounded metadata escapes the transport. Never expose provider messages or request headers.
+@derive(Copy, Eq)
+pub enum SendError {
+    InvalidCredentials,
+    InvalidKey,
+    InvalidMessage,
+    Conflict,
+    Quota,
+    Rejected { status: u16 },
+    Retry { status: u16, retry_after_secs: Option<u64> },
+    Transport,
+    InvalidResponse,
+}
+
+@derive(std.Json)
+priv struct Receipt { id: str }
+
+@derive(std.Json)
+priv struct Failure { name: str }
+
+priv fn single_address(address: str) -> bool {
+    if address.len() > 254 { return false }
+    let parts = address.split_once("@") ?? return false
+    let name = parts.before
+    if name.is_empty() || name.len() > 64 || name.starts_with(".") || name.ends_with(".") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '+' { return false }
+    }
+    let labels = parts.after.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            if !std.text.is_ascii_alnum(label.byte(i)) && label.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_text(value: str, multiline: bool) -> bool {
+    if value.len() > (if multiline { 65536u64 } else { 200u64 }) || value.trim().is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if multiline && (b == '\n' || b == '\t') { continue }
+        if b < 32 || b == 127 { return false }
+    }
+    multiline || (!value.contains("\u{2028}") && !value.contains("\u{2029}") && !value.contains("\u{85}"))
+}
+
+priv fn validate(message: Message, key: str) fails { SendError } {
+    if key.is_empty() || key.len() > 256 { fail .InvalidKey }
+    for i in 0..key.len() {
+        if key.byte(i) <= 32 || key.byte(i) >= 127 { fail .InvalidKey }
+    }
+    if !single_address(message.sender) || !single_address(message.recipient) ||
+        (!message.reply_to.is_empty() && !single_address(message.reply_to)) ||
+        !valid_text(message.subject, false) || !valid_text(message.text, true) || !valid_text(message.html, true) {
+        fail .InvalidMessage
+    }
+}
+
+priv fn failure(response: http.ClientResponse) -> SendError {
+    let status = response.status
+    if status == 409 || status == 429 {
+        let error = response.json<Failure>() ?? Failure { name: "" }
+        if status == 409 && error.name != "concurrent_idempotent_requests" { return .Conflict }
+        if status == 429 && (error.name == "daily_quota_exceeded" || error.name == "monthly_quota_exceeded") {
+            return .Quota
+        }
+    }
+    if status == 408 || status == 409 || status == 429 || (status >= 500 && status < 600) {
+        return .Retry { status, retry_after_secs: response.retry_after_secs() }
+    }
+    .Rejected { status }
+}
+
+/// Submit one delivery attempt. Retry only with the same account, key and message.
+pub fn send_email(api_key: str, idempotency_key: str, message: Message) -> str
+    needs { http.Client } fails { SendError } {
+    validate(message, idempotency_key)?
+    let request = http.ClientRequest.post("https://api.resend.com/emails")
+        .with_timeout(.{ connect_ms: 5000, headers_ms: 10000, idle_ms: 10000, total_ms: 25000 })
+        .with_max_response_bytes(65536)
+    let auth = request.with_bearer(api_key) ?? fail SendError.InvalidCredentials
+    let keyed = auth.with_header("Idempotency-Key", idempotency_key) ?? fail SendError.InvalidKey
+    let agent = keyed.with_header("User-Agent", "vamp-resend/0.0.1") ?? fail SendError.InvalidMessage
+    let response = http.Client.execute(agent.with_json(message)) ?? fail SendError.Transport
+    if !response.is_ok() { fail failure(response) }
+    let receipt = response.json<Receipt>() ?? fail SendError.InvalidResponse
+    if receipt.id.is_empty() || receipt.id.len() > 128 { fail .InvalidResponse }
+    for i in 0..receipt.id.len() {
+        let b = receipt.id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail .InvalidResponse }
+    }
+    receipt.id
+}

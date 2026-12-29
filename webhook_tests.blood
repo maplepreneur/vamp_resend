@@ -1,0 +1,46 @@
+namespace vamp_resend
+
+// The public interoperability vector from https://docs.svix.com/receiving/verifying-payloads/how-manual
+priv const TEST_SECRET: str = "whsec_plJ3nmyCDGBKInavdOK15jsl"
+priv const TEST_BODY: str = "{\"event_type\":\"ping\",\"data\":{\"success\":true}}"
+priv const TEST_SIGNATURE: str = "v1,rAvfW3dJ/X/qxhsaXPOyyCGmRKsaKWcsNccKXlIktD0="
+priv const TEST_TIME: u64 = 1731705121
+
+priv fn svix_headers() -> WebhookHeaders {
+    WebhookHeaders { id: "msg_loFOjxBNrRLzqYUf", timestamp: "1731705121", signature: TEST_SIGNATURE.clone() }
+}
+
+test "the Svix example verifies with the exact bytes and any valid v1 signature" {
+    let headers = svix_headers()
+    verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME)?
+    headers.signature = "v2,unknown v1,bad $TEST_SIGNATURE"
+    verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME)?
+    let changed = "$TEST_BODY "
+    assert (try verify_webhook(TEST_SECRET, headers, changed, TEST_TIME)) is .Err(.InvalidSignature)
+    headers.id = "msg_another"
+    assert (try verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME)) is .Err(.InvalidSignature)
+}
+
+test "webhook verification rejects malformed secrets, times and signatures" {
+    let headers = svix_headers()
+    for secret in ["", "not-whsec", "whsec_!", "whsec_", "whsec_YQ=="] {
+        assert (try verify_webhook(secret, headers, TEST_BODY, TEST_TIME)) is .Err(.InvalidSecret)
+    }
+    for stamp in ["", "+1731705121", "01731705121", "173.1705121", "18446744073709551616"] {
+        headers.timestamp = stamp.clone()
+        assert (try verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME)) is .Err(.InvalidHeader)
+    }
+    headers.timestamp = "1731705121"
+    for signature in ["v2,rAvfW3dJ/X/qxhsaXPOyyCGmRKsaKWcsNccKXlIktD0=", "v1,", "v1,YQ==", "v1,invalid"] {
+        headers.signature = signature.clone()
+        assert (try verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME)) is .Err(.InvalidSignature)
+    }
+}
+
+test "webhook time window permits five minutes either way" {
+    let headers = svix_headers()
+    verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME + 300)?
+    verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME - 300)?
+    assert (try verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME + 301)) is .Err(.Expired)
+    assert (try verify_webhook(TEST_SECRET, headers, TEST_BODY, TEST_TIME - 301)) is .Err(.Expired)
+}

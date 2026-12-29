@@ -1,0 +1,52 @@
+namespace vamp_resend
+
+/// Raw Svix-Id, Svix-Timestamp and Svix-Signature header values.
+pub struct WebhookHeaders {
+    pub id: str
+    pub timestamp: str
+    pub signature: str
+}
+
+@derive(Copy, Eq)
+pub enum WebhookError { InvalidSecret, InvalidHeader, Expired, InvalidSignature, InvalidBody }
+
+priv fn check_headers(headers: WebhookHeaders, now_secs: u64) fails { WebhookError } {
+    if headers.id.is_empty() || headers.id.len() > 256 || headers.timestamp.len() > 20 ||
+        headers.signature.is_empty() || headers.signature.len() > 4096 { fail .InvalidHeader }
+    for i in 0..headers.id.len() {
+        let b = headers.id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail .InvalidHeader }
+    }
+    let stamp = std.num.parse_u64(headers.timestamp) ?? fail WebhookError.InvalidHeader
+    if "$stamp" != headers.timestamp { fail .InvalidHeader }
+    let distance = if now_secs > stamp { now_secs - stamp } else { stamp - now_secs }
+    if distance > 300 { fail .Expired }
+}
+
+/// Authenticate the raw request before parsing. Deduplicate by account and header ID in the application.
+pub fn verify_webhook(secret: str, headers: WebhookHeaders, raw_body: [u8], now_secs: u64) fails { WebhookError } {
+    check_headers(headers, now_secs)?
+    if raw_body.len == 0 || raw_body.len > 1048576 { fail .InvalidBody }
+    if !secret.starts_with("whsec_") || secret.len() > 256 { fail .InvalidSecret }
+    let encoded: [u8] = secret
+    let key = [0u8; 192]
+    defer std.mem.volatile_zero(mut key)
+    let n = std.enc.base64_decode_into(encoded[6..encoded.len], .Standard, mut key) ?? fail WebhookError.InvalidSecret
+    if n < 16 { fail .InvalidSecret }
+
+    let mac = std.crypto.HmacSha256.new(key[0..n])
+    mac.update(headers.id)
+    mac.update(".")
+    mac.update(headers.timestamp)
+    mac.update(".")
+    mac.update(raw_body)
+    let expected = mac.finish()
+    defer std.mem.volatile_zero(mut expected)
+    for entry in headers.signature.split(" ") {
+        let tag = entry.strip_prefix("v1,") ?? continue
+        let decoded = [0u8; 32]
+        let count = std.enc.base64_decode_into(tag, .Standard, mut decoded) ?? continue
+        if count == 32 && std.crypto.ct_eq_fixed(decoded, expected) { return }
+    }
+    fail .InvalidSignature
+}

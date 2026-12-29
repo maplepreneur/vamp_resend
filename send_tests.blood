@@ -1,0 +1,117 @@
+namespace vamp_resend
+
+priv fn sample() -> Message {
+    Message {
+        sender: "weekly@example.invalid", recipient: "alex+weekly@example.invalid", subject: "Weekly issue",
+        text: "Hello, \"Alex\"\nNews & notes", html: "<p>News &amp; notes</p>"
+    }
+}
+
+test "one authenticated POST uses the caller's stable delivery key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200, "{\"id\":\"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794\"}")
+        let sent = send_email("re_fictional", "weekly/42", sample())?
+        assert sent == "49a3999c-0ce1-4ea6-ab68-afcd6dc2e794"
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let requests = http.ClientStubCtrl.requests()
+        let req = requests[0]
+        assert req.method == .Post && req.url == "https://api.resend.com/emails"
+        assert req.headers.get("authorization") == .Some("Bearer re_fictional")
+        assert req.headers.get("idempotency-key") == .Some("weekly/42")
+        assert req.headers.get("user-agent") == .Some("vamp-resend/0.0.1")
+        assert req.timeout.connect_ms == 5000 && req.timeout.total_ms == 25000
+        assert req.max_response_bytes == 65536
+        assert req.body.default_content_type() == .Some("application/json")
+        assert req.body == .Json { data: "{\"from\":\"weekly@example.invalid\",\"to\":\"alex+weekly@example.invalid\",\"subject\":\"Weekly issue\",\"text\":\"Hello, \\\"Alex\\\"\\nNews & notes\",\"html\":\"<p>News &amp; notes</p>\"}" }
+    }
+}
+
+test "reply-to stays a single explicit address" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200, "{\"id\":\"email-42\"}")
+        let message = sample()
+        message.reply_to = "manager@example.invalid"
+        assert send_email("re_fictional", "send:42", message)? == "email-42"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].body == .Json { data: std.json.encode(message) }
+        assert std.json.encode(message).contains("\"reply_to\":\"manager@example.invalid\"")
+    }
+}
+
+test "bad credentials, keys and malformed letters stop before the HTTP client" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for key in ["", " re_fictional", "re_one\r\nBcc: more", "re_one\n"] {
+            assert (try send_email(key, "send:42", sample())) is .Err(.InvalidCredentials)
+        }
+        let long_key = ""
+        for _ in 0..257 { long_key.push("a") }
+        for key in ["", " ", "mail\ncopy", "mail\tcopy", long_key] {
+            assert (try send_email("re_fictional", key, sample())) is .Err(.InvalidKey)
+        }
+        for address in ["a@a", "a@@b.invalid", "a@-b.invalid", "a@b.invalid\r\nCc: bad@a.invalid", "a@b.invalid,b@c.invalid"] {
+            let invalid = sample()
+            invalid.reply_to = address.clone()
+            assert (try send_email("re_fictional", "send:42", invalid)) is .Err(.InvalidMessage)
+            invalid.reply_to = ""
+            invalid.recipient = address.clone()
+            assert (try send_email("re_fictional", "send:42", invalid)) is .Err(.InvalidMessage)
+        }
+        let message = sample()
+        message.subject = "Hello\r\nCc: extra@example.invalid"
+        assert (try send_email("re_fictional", "send:42", message)) is .Err(.InvalidMessage)
+        message.subject = "Hello"
+        message.html = ""
+        assert (try send_email("re_fictional", "send:42", message)) is .Err(.InvalidMessage)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "only a nonempty receipt ID confirms acceptance" {
+    for body in ["", "{}", "not JSON", "{\"id\":42}", "{\"id\":\"\"}", "{\"id\":\" \"}", "{\"id\":\"a\\nb\"}"] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/emails", 200, body)
+            assert (try send_email("re_fictional", "send:42", sample())) is .Err(.InvalidResponse)
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+priv fn assert_failure(status: u16, body: str, expected: SendError) {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", status, body)
+        assert (try send_email("re_fictional", "send:42", sample())) == .Err(expected)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "quota, throttling, duplicate payloads and concurrent attempts need distinct decisions" {
+    assert_failure(429, "{\"name\":\"monthly_quota_exceeded\"}", .Quota)
+    assert_failure(429, "{\"name\":\"daily_quota_exceeded\"}", .Quota)
+    assert_failure(429, "{\"name\":\"rate_limit_exceeded\"}", .Retry { status: 429, retry_after_secs: .None })
+    assert_failure(409, "{\"name\":\"concurrent_idempotent_requests\"}", .Retry { status: 409, retry_after_secs: .None })
+    assert_failure(409, "{\"name\":\"invalid_idempotent_request\"}", .Conflict)
+    assert_failure(409, "broken", .Conflict)
+    assert_failure(401, "{\"message\":\"Bearer re_fictional\"}", .Rejected { status: 401 })
+    assert_failure(302, "redirect", .Rejected { status: 302 })
+    assert_failure(503, "unavailable", .Retry { status: 503, retry_after_secs: .None })
+}
+
+test "retry delay is exposed without automatically re-sending" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Retry-After", "120")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 429, move headers, []))
+        assert (try send_email("re_fictional", "send:42", sample())) == .Err(.Retry { status: 429, retry_after_secs: .Some(120) })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a timeout hides provider details and leaves the outcome unresolved" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert (try send_email("re_fictional", "send:42", sample())) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
