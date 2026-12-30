@@ -9,7 +9,7 @@ A Blood 0.0.24 adapter for [Resend email submission](https://resend.com/docs/api
 Run from a generated Vampiric app with Blood 0.0.24.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_resend@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:VampiricHQ/vamp_resend@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
 vamp check
 vamp test
 ```
