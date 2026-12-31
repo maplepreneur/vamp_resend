@@ -6,6 +6,8 @@ A Blood 0.0.24 adapter for [Resend email submission](https://resend.com/docs/api
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Provide sender details and credentials in your mailer. Installation sends no messages.
+
 Run from a generated Vampiric app with Blood 0.0.24.
 
 ```sh

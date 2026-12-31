@@ -2,6 +2,8 @@ Vampiric Resend submits a text and HTML email to one recipient. For a booking co
 
 ## Test a booking confirmation
 
+There is no local setup prompt. The starter leaves sender configuration and credentials to your app. You can test the message layout without a provider account.
+
 `vamp add resend` creates `app/services/vamp_resend.blood`. Its `extension_send` helper takes the API key, a delivery key and a `vamp_resend.Message`. Start with a fictional recipient and a stub so the test cannot send mail.
 
 Save this in `test/confirmation_tests.blood` with your app namespace in place of `fieldnotes`.

@@ -1,0 +1,5 @@
+namespace vamp_resend.setup
+
+pub const SUMMARY: str = ""
+
+// The app supplies sender details and credentials at runtime.
